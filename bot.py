@@ -40,6 +40,8 @@ DEFAULT_CONFIG = {
     "support_team_role_id": 1444995538054418452,
 }
 
+BRAND_NAME = "PvPHeroes | VRBW"
+
 try:
     GUILD_SCOPE_ID = int(os.environ.get("DISCORD_GUILD_ID", "0")) or DEFAULT_CONFIG["guild_id"]
 except ValueError:
@@ -368,9 +370,9 @@ async def _send_welcome_message(member: discord.Member) -> None:
     member_count = member.guild.member_count or len(member.guild.members)
     ordinal = _format_ordinal(member_count)
     embed = discord.Embed(
-        title="Welcome to the server!",
+        title=f"Welcome to {BRAND_NAME}!",
         description=(
-            f"{member.mention}, we're excited to have you here!\n"
+            f"{member.mention}, welcome to **{BRAND_NAME}**!\n"
             f"You are the {ordinal} member in this community (#{member_count:,})."
         ),
         color=discord.Color.blurple(),
@@ -381,7 +383,7 @@ async def _send_welcome_message(member: discord.Member) -> None:
         value="Check out the info channels and say hi to everyone!",
         inline=False,
     )
-    embed.set_footer(text=member.guild.name)
+    embed.set_footer(text=BRAND_NAME)
 
     try:
         await channel.send(embed=embed)
@@ -494,7 +496,7 @@ TICKET_DETAILS: dict[TicketType, dict[str, object]] = {
     },
 }
 
-SUPPORT_PANEL_FOOTER = "Support Ticket Panel • Autorole Bot"
+SUPPORT_PANEL_FOOTER = f"Support Ticket Panel • {BRAND_NAME}"
 
 
 def _ticket_label(ticket_type: TicketType) -> str:
@@ -539,14 +541,14 @@ async def _create_ticket_thread(
         LOGGER.warning("Unable to add %s to thread %s", member, thread.id)
 
     embed = discord.Embed(
-        title=f"{_ticket_label(ticket_type)} Ticket",
+        title=f"{BRAND_NAME} • {_ticket_label(ticket_type)} Ticket",
         color=_ticket_color(ticket_type),
         description=f"Ticket opened by {member.mention}",
     )
     for field_name, value in responses.items():
         display_value = value.strip() if value and value.strip() else "No response provided."
         embed.add_field(name=field_name, value=display_value, inline=False)
-    embed.set_footer(text=f"User ID: {member.id}")
+    embed.set_footer(text=f"{BRAND_NAME} • User ID: {member.id}")
 
     await thread.send(content=member.mention, embed=embed)
     await _grant_support_team_access(thread)
@@ -787,11 +789,11 @@ async def ensure_support_panel(guild: discord.Guild) -> None:
         return
 
     embed = discord.Embed(
-        title="How can we help you?",
+        title=f"{BRAND_NAME} Support Desk",
         description=(
-            "Use the menu below to open a ticket for general help, partnerships, "
-            "or reports. Need to join the team? Submit a staff/content application "
-            "with the button."
+            f"Need help inside **{BRAND_NAME}**? Use the menu below to open a ticket "
+            "for general help, partnerships, or reports. Want to join the team? Submit "
+            "a staff or creator application with the button."
         ),
         color=discord.Color.dark_teal(),
     )
@@ -1126,7 +1128,7 @@ async def slash_warnings(
         )
         return
     embed = discord.Embed(
-        title=f"Warnings for {member}",
+        title=f"{BRAND_NAME} • Warnings for {member.display_name}",
         color=discord.Color.orange(),
         description=f"{len(entries)} warning(s) on file.",
     )
@@ -1140,6 +1142,7 @@ async def slash_warnings(
             value=f"{moderator_ref}: {reason}",
             inline=False,
         )
+    embed.set_footer(text=BRAND_NAME)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
