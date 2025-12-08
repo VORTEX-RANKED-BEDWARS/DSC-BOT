@@ -39,6 +39,8 @@ DEFAULT_CONFIG = {
 
 BRAND_NAME = "PvPHeroes | VRBW"
 
+SUPPORT_ROLE_ID = 1444995538054418452
+
 try:
     GUILD_SCOPE_ID = int(os.environ.get("DISCORD_GUILD_ID", "0")) or DEFAULT_CONFIG["guild_id"]
 except ValueError:
@@ -46,6 +48,7 @@ except ValueError:
 GUILD_OBJECT = discord.Object(id=GUILD_SCOPE_ID)
 _TREE_SYNCED = False
 _SELF_ROLE_VIEWS_REGISTERED = False
+_TICKET_VIEWS_REGISTERED = False
 
 DATA_DIR = Path("data")
 WARNINGS_FILE = DATA_DIR / "warnings.json"
@@ -548,12 +551,13 @@ class CreateTicketButton(discord.ui.Button):
                 ),
             }
 
-            support_role = discord.utils.get(interaction.guild.roles, name="Support")
+            support_role = interaction.guild.get_role(SUPPORT_ROLE_ID)
             if support_role:
                 overwrites[support_role] = discord.PermissionOverwrite(
                     view_channel=True,
                     send_messages=True,
                     read_message_history=True,
+                    manage_messages=True,
                 )
 
             channel_name = f"ticket-{interaction.user.name.lower().replace(' ', '-')[:20]}"
@@ -575,7 +579,7 @@ class CreateTicketButton(discord.ui.Button):
                 description=(
                     f"Hello {interaction.user.mention}!\n\n"
                     "A staff member will assist you shortly. Please describe your issue or question below.\n\n"
-                    "Use `/ticket close` to close this ticket when your issue is resolved."
+                    "Use `/ticket_close` or the button below to close this ticket when your issue is resolved."
                 ),
                 color=discord.Color.green(),
             )
@@ -583,8 +587,11 @@ class CreateTicketButton(discord.ui.Button):
             embed.timestamp = datetime.utcnow()
 
             view = TicketControlView()
-            await channel.send(embed=embed, view=view)
+            message = await channel.send(embed=embed, view=view)
             await channel.send(f"{interaction.user.mention} Support team will be with you shortly!")
+
+            ticket["control_message_id"] = message.id
+            _save_tickets()
 
             await interaction.followup.send(
                 f"Ticket created: {channel.mention}",
@@ -638,8 +645,10 @@ class TicketControlView(discord.ui.View):
             interaction.user.guild_permissions.manage_channels
             or interaction.user.guild_permissions.administrator
         )
+        support_role = interaction.guild.get_role(SUPPORT_ROLE_ID)
+        is_support = support_role and support_role in interaction.user.roles
 
-        if not (is_owner or is_staff):
+        if not (is_owner or is_staff or is_support):
             await interaction.response.send_message(
                 "Only the ticket owner or staff can close this ticket.",
                 ephemeral=True,
@@ -811,17 +820,24 @@ async def on_ready() -> None:
     guild = bot.get_guild(config.guild_id)
     guild_info = f" guild={guild.name} ({guild.id})" if guild else ""
     LOGGER.info("Bot connected as %s.%s", bot.user, guild_info)
-    global _TREE_SYNCED, _SELF_ROLE_VIEWS_REGISTERED
+    global _TREE_SYNCED, _SELF_ROLE_VIEWS_REGISTERED, _TICKET_VIEWS_REGISTERED
     if not _SELF_ROLE_VIEWS_REGISTERED:
         for entry in _SELF_ROLE_CONFIGS:
             _register_self_role_view(entry)
         _SELF_ROLE_VIEWS_REGISTERED = True
+    if not _TICKET_VIEWS_REGISTERED:
         for entry in _TICKET_PANELS:
             bot.add_view(TicketPanelView(), message_id=entry.get("message_id"))
         for guild_id_str, guild_tickets in _TICKETS.items():
             for channel_id_str, ticket in guild_tickets.items():
                 if not ticket.get("closed", False):
-                    bot.add_view(TicketControlView())
+                    message_id = ticket.get("control_message_id")
+                    if message_id:
+                        bot.add_view(TicketControlView(), message_id=message_id)
+        bot.add_view(TicketPanelView())
+        bot.add_view(TicketControlView())
+        _TICKET_VIEWS_REGISTERED = True
+        LOGGER.info("Ticket views registered for persistence")
     if not _TREE_SYNCED:
         try:
             await bot.tree.sync(guild=discord.Object(id=config.guild_id))
@@ -1207,8 +1223,10 @@ async def ticket_close(interaction: discord.Interaction) -> None:
         interaction.user.guild_permissions.manage_channels
         or interaction.user.guild_permissions.administrator
     )
+    support_role = interaction.guild.get_role(SUPPORT_ROLE_ID)
+    is_support = support_role and support_role in interaction.user.roles
 
-    if not (is_owner or is_staff):
+    if not (is_owner or is_staff or is_support):
         await interaction.response.send_message(
             "Only the ticket owner or staff can close this ticket.",
             ephemeral=True,
@@ -1249,13 +1267,19 @@ async def ticket_close(interaction: discord.Interaction) -> None:
 @app_commands.guilds(GUILD_OBJECT)
 @app_commands.guild_only()
 @app_commands.describe(member="Member to add to the ticket")
-@app_commands.checks.has_permissions(manage_channels=True)
 async def ticket_add(
     interaction: discord.Interaction,
     member: discord.Member,
 ) -> None:
     config = await _guard_interaction_in_guild(interaction)
     if config is None or interaction.guild is None or interaction.channel is None:
+        return
+
+    if not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message(
+            "This command can only be used inside the guild.",
+            ephemeral=True,
+        )
         return
 
     ticket = _get_ticket(interaction.guild.id, interaction.channel.id)
@@ -1269,6 +1293,20 @@ async def ticket_add(
     if ticket.get("closed", False):
         await interaction.response.send_message(
             "This ticket is already closed.",
+            ephemeral=True,
+        )
+        return
+
+    is_staff = (
+        interaction.user.guild_permissions.manage_channels
+        or interaction.user.guild_permissions.administrator
+    )
+    support_role = interaction.guild.get_role(SUPPORT_ROLE_ID)
+    is_support = support_role and support_role in interaction.user.roles
+
+    if not (is_staff or is_support):
+        await interaction.response.send_message(
+            "Only staff or support team can add members to tickets.",
             ephemeral=True,
         )
         return
@@ -1299,13 +1337,19 @@ async def ticket_add(
 @app_commands.guilds(GUILD_OBJECT)
 @app_commands.guild_only()
 @app_commands.describe(member="Member to remove from the ticket")
-@app_commands.checks.has_permissions(manage_channels=True)
 async def ticket_remove(
     interaction: discord.Interaction,
     member: discord.Member,
 ) -> None:
     config = await _guard_interaction_in_guild(interaction)
     if config is None or interaction.guild is None or interaction.channel is None:
+        return
+
+    if not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message(
+            "This command can only be used inside the guild.",
+            ephemeral=True,
+        )
         return
 
     ticket = _get_ticket(interaction.guild.id, interaction.channel.id)
@@ -1319,6 +1363,20 @@ async def ticket_remove(
     if ticket.get("user_id") == member.id:
         await interaction.response.send_message(
             "You cannot remove the ticket owner.",
+            ephemeral=True,
+        )
+        return
+
+    is_staff = (
+        interaction.user.guild_permissions.manage_channels
+        or interaction.user.guild_permissions.administrator
+    )
+    support_role = interaction.guild.get_role(SUPPORT_ROLE_ID)
+    is_support = support_role and support_role in interaction.user.roles
+
+    if not (is_staff or is_support):
+        await interaction.response.send_message(
+            "Only staff or support team can remove members from tickets.",
             ephemeral=True,
         )
         return
