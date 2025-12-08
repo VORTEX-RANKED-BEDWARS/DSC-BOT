@@ -466,7 +466,31 @@ def _register_self_role_view(entry: dict[str, Any]) -> None:
     guild = bot.get_guild(entry.get("guild_id", 0))
     role_ids = [int(role_id) for role_id in entry.get("roles", [])]
     view = SelfRoleView(role_ids, guild)
-    bot.add_view(view, message_id=entry.get("message_id"))
+    message_id = entry.get("message_id")
+    if message_id:
+        bot.add_view(view, message_id=message_id)
+
+
+def _register_self_role_buttons_global(role_ids: list[int], guild: discord.Guild | None) -> None:
+    """Register individual self-role buttons globally for persistence.
+    
+    Since each button uses custom_id='selfrole:{role_id}', registering them
+    globally ensures they work even if the message-specific view isn't loaded.
+    """
+    registered_ids = set()
+    for role_id in role_ids:
+        if role_id in registered_ids:
+            continue
+        registered_ids.add(role_id)
+        label = "Role"
+        if guild:
+            role = guild.get_role(role_id)
+            if role:
+                label = role.name
+        button = SelfRoleButton(role_id, label)
+        view = discord.ui.View(timeout=None)
+        view.add_item(button)
+        bot.add_view(view)
 
 
 def _build_self_role_embed(roles: list[discord.Role]) -> discord.Embed:
@@ -822,9 +846,16 @@ async def on_ready() -> None:
     LOGGER.info("Bot connected as %s.%s", bot.user, guild_info)
     global _TREE_SYNCED, _SELF_ROLE_VIEWS_REGISTERED, _TICKET_VIEWS_REGISTERED
     if not _SELF_ROLE_VIEWS_REGISTERED:
+        all_role_ids = set()
         for entry in _SELF_ROLE_CONFIGS:
             _register_self_role_view(entry)
+            role_ids = [int(role_id) for role_id in entry.get("roles", [])]
+            all_role_ids.update(role_ids)
+        if all_role_ids:
+            guild = bot.get_guild(config.guild_id)
+            _register_self_role_buttons_global(list(all_role_ids), guild)
         _SELF_ROLE_VIEWS_REGISTERED = True
+        LOGGER.info("Self-role views registered for persistence (%d unique roles)", len(all_role_ids))
     if not _TICKET_VIEWS_REGISTERED:
         for entry in _TICKET_PANELS:
             bot.add_view(TicketPanelView(), message_id=entry.get("message_id"))
@@ -1128,6 +1159,7 @@ async def selfroles(
     _SELF_ROLE_CONFIGS.append(entry)
     _save_self_role_configs()
     _register_self_role_view(entry)
+    _register_self_role_buttons_global(role_ids, interaction.guild)
 
     await interaction.response.send_message(
         f"Self-role panel posted in {channel.mention}.",
