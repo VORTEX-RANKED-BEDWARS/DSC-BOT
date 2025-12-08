@@ -5,8 +5,6 @@ specified guild. It also exposes a manual command for administrators to
 re-assign the autorole to all members.
 """
 from __future__ import annotations
-
-import enum
 import json
 import logging
 import os
@@ -36,8 +34,6 @@ DEFAULT_CONFIG = {
     "guild_id": 1443680950952394784,
     "role_id": 1444126866746245253,
     "welcome_channel_id": 1444126854553403442,
-    "support_channel_id": 1444126841811112006,
-    "support_team_role_id": 1444995538054418452,
 }
 
 BRAND_NAME = "PvPHeroes | VRBW"
@@ -48,6 +44,7 @@ except ValueError:
     GUILD_SCOPE_ID = DEFAULT_CONFIG["guild_id"]
 GUILD_OBJECT = discord.Object(id=GUILD_SCOPE_ID)
 _TREE_SYNCED = False
+_SELF_ROLE_VIEWS_REGISTERED = False
 
 DATA_DIR = Path("data")
 WARNINGS_FILE = DATA_DIR / "warnings.json"
@@ -176,8 +173,6 @@ class BotConfig:
     guild_id: int
     role_id: int
     welcome_channel_id: int | None = None
-    support_channel_id: int | None = None
-    support_team_role_id: int | None = None
 
     @classmethod
     def from_env(cls) -> "BotConfig":
@@ -211,24 +206,11 @@ class BotConfig:
             default=DEFAULT_CONFIG["welcome_channel_id"],
             required=False,
         )
-        support_channel_id = _coerce_int(
-            "DISCORD_SUPPORT_CHANNEL_ID",
-            default=DEFAULT_CONFIG["support_channel_id"],
-            required=False,
-        )
-        support_team_role_id = _coerce_int(
-            "DISCORD_SUPPORT_TEAM_ROLE_ID",
-            default=DEFAULT_CONFIG["support_team_role_id"],
-            required=False,
-        )
-
         return cls(
             token=token,
             guild_id=guild_id or 0,
             role_id=role_id or 0,
             welcome_channel_id=welcome_channel_id,
-            support_channel_id=support_channel_id,
-            support_team_role_id=support_team_role_id,
         )
 
 
@@ -281,15 +263,16 @@ async def _resolve_welcome_channel(
         return None
 
     candidate: discord.TextChannel | None = None
-    if config.welcome_channel_id:
-        channel = guild.get_channel(config.welcome_channel_id)
+    target_channel_id = config.welcome_channel_id or DEFAULT_CONFIG["welcome_channel_id"]
+    if target_channel_id:
+        channel = guild.get_channel(target_channel_id)
         if channel is None:
             try:
-                channel = await guild.fetch_channel(config.welcome_channel_id)
+                channel = await guild.fetch_channel(target_channel_id)
             except discord.HTTPException as exc:
                 LOGGER.error(
                     "Failed to fetch welcome channel %s: %s",
-                    config.welcome_channel_id,
+                    target_channel_id,
                     exc,
                 )
         candidate = await _ensure_text_channel(channel)
@@ -307,48 +290,106 @@ async def _resolve_welcome_channel(
     return None
 
 
-async def _resolve_support_channel(
-    guild: discord.Guild,
-) -> discord.TextChannel | None:
-    config = _require_config()
-    if not config.support_channel_id:
-        return None
-    channel = guild.get_channel(config.support_channel_id)
-    if channel is None:
+SELF_ROLES_FILE = DATA_DIR / "self_roles.json"
+
+
+def _load_self_role_configs() -> list[dict[str, Any]]:
+    DATA_DIR.mkdir(exist_ok=True)
+    if SELF_ROLES_FILE.exists():
         try:
-            channel = await guild.fetch_channel(config.support_channel_id)
-        except discord.HTTPException as exc:
-            LOGGER.error(
-                "Unable to fetch support channel %s: %s",
-                config.support_channel_id,
-                exc,
-            )
-            return None
-    if isinstance(channel, discord.TextChannel):
-        return channel
-    LOGGER.error(
-        "Support channel %s is not a text channel.", config.support_channel_id
-    )
-    return None
+            with SELF_ROLES_FILE.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+                if isinstance(data, list):
+                    return data  # type: ignore[return-value]
+        except json.JSONDecodeError as exc:
+            LOGGER.warning("Failed to parse self-role file: %s", exc)
+    return []
 
 
-def _support_role(guild: discord.Guild) -> discord.Role | None:
-    config = _require_config()
-    if not config.support_team_role_id:
-        return None
-    role = guild.get_role(config.support_team_role_id)
-    if role is None:
-        LOGGER.warning(
-            "Support team role %s not found in guild %s",
-            config.support_team_role_id,
-            guild.id,
+def _save_self_role_configs() -> None:
+    DATA_DIR.mkdir(exist_ok=True)
+    with SELF_ROLES_FILE.open("w", encoding="utf-8") as handle:
+        json.dump(_SELF_ROLE_CONFIGS, handle, indent=2)
+
+
+_SELF_ROLE_CONFIGS: list[dict[str, Any]] = _load_self_role_configs()
+
+
+class SelfRoleButton(discord.ui.Button):
+    def __init__(self, role_id: int, label: str) -> None:
+        super().__init__(
+            label=label[:80] or "Role",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"selfrole:{role_id}",
         )
-    return role
+        self.role_id = role_id
+
+    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "This action can only be used inside the server.",
+                ephemeral=True,
+            )
+            return
+
+        role = interaction.guild.get_role(self.role_id)
+        if role is None:
+            await interaction.response.send_message(
+                "That role no longer exists. Please ask an admin to refresh the panel.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            if role in interaction.user.roles:
+                await interaction.user.remove_roles(role, reason="Self-role panel toggle")
+                message = f"Removed {role.mention}."
+            else:
+                await interaction.user.add_roles(role, reason="Self-role panel toggle")
+                message = f"Added {role.mention}."
+        except discord.HTTPException:
+            await interaction.response.send_message(
+                "I could not update your roles. Please ensure I have permission.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_message(message, ephemeral=True)
 
 
-def _has_support_role(member: discord.Member) -> bool:
-    role = _support_role(member.guild)
-    return bool(role and role in member.roles)
+class SelfRoleView(discord.ui.View):
+    def __init__(self, role_ids: list[int], guild: discord.Guild | None = None) -> None:
+        super().__init__(timeout=None)
+        for role_id in role_ids:
+            label = "Role"
+            if guild:
+                role = guild.get_role(role_id)
+                if role:
+                    label = role.name
+            self.add_item(SelfRoleButton(role_id, label))
+
+
+def _register_self_role_view(entry: dict[str, Any]) -> None:
+    guild = bot.get_guild(entry.get("guild_id", 0))
+    role_ids = [int(role_id) for role_id in entry.get("roles", [])]
+    view = SelfRoleView(role_ids, guild)
+    bot.add_view(view, message_id=entry.get("message_id"))
+
+
+def _build_self_role_embed(roles: list[discord.Role]) -> discord.Embed:
+    lines = [role.mention for role in roles]
+    embed = discord.Embed(
+        title="Choose Your Roles",
+        description="Tap a button below to toggle the matching role.",
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="Available roles",
+        value="\n".join(lines),
+        inline=False,
+    )
+    embed.set_footer(text=f"{BRAND_NAME} • Self roles")
+    return embed
 
 
 def _format_ordinal(value: int) -> str:
@@ -422,457 +463,6 @@ async def _guard_interaction_moderator(
     return config, interaction.user
 
 
-async def _ticket_staff_guard(
-    interaction: discord.Interaction,
-) -> tuple[discord.Thread, discord.Member] | None:
-    config = await _guard_interaction_in_guild(interaction)
-    if config is None or interaction.guild is None:
-        return None
-    if not isinstance(interaction.channel, discord.Thread):
-        message = "This command can only be used inside a ticket thread."
-        if interaction.response.is_done():
-            await interaction.followup.send(message, ephemeral=True)
-        else:
-            await interaction.response.send_message(message, ephemeral=True)
-        return None
-    if not isinstance(interaction.user, discord.Member):
-        await interaction.response.send_message(
-            "Only members inside the guild can run this.", ephemeral=True
-        )
-        return None
-    if not _has_support_role(interaction.user):
-        await interaction.response.send_message(
-            "You need the support role to manage tickets.", ephemeral=True
-        )
-        return None
-    return interaction.channel, interaction.user
-
-
-class TicketType(str, enum.Enum):
-    GENERAL = "general"
-    PARTNER = "partner"
-    REPORT = "report"
-    STAFF = "staff"
-    CREATOR = "creator"
-    BUILDER = "builder"
-
-
-TICKET_DETAILS: dict[TicketType, dict[str, object]] = {
-    TicketType.GENERAL: {
-        "label": "General Support",
-        "emoji": "💬",
-        "description": "Ask questions or get help from staff.",
-        "color": discord.Color.blurple(),
-    },
-    TicketType.PARTNER: {
-        "label": "Partnership Inquiry",
-        "emoji": "🤝",
-        "description": "Discuss partnership opportunities.",
-        "color": discord.Color.green(),
-    },
-    TicketType.REPORT: {
-        "label": "Report User / Issue",
-        "emoji": "🚨",
-        "description": "Report rule breaks or technical problems.",
-        "color": discord.Color.red(),
-    },
-    TicketType.STAFF: {
-        "label": "Staff App",
-        "emoji": "🛡️",
-        "description": "Apply to join the moderation team.",
-        "color": discord.Color.gold(),
-    },
-    TicketType.CREATOR: {
-        "label": "Creator App",
-        "emoji": "🎥",
-        "description": "Apply as a content creator (1k subs / 500 views).",
-        "color": discord.Color.orange(),
-    },
-    TicketType.BUILDER: {
-        "label": "Builder App",
-        "emoji": "🧱",
-        "description": "Apply to help build maps or arenas.",
-        "color": discord.Color.dark_gold(),
-    },
-}
-
-SUPPORT_PANEL_FOOTER = f"Support Ticket Panel • {BRAND_NAME}"
-
-
-def _ticket_label(ticket_type: TicketType) -> str:
-    return TICKET_DETAILS[ticket_type]["label"]  # type: ignore[index]
-
-
-def _ticket_color(ticket_type: TicketType) -> discord.Color:
-    return TICKET_DETAILS[ticket_type]["color"]  # type: ignore[index]
-
-
-def _sanitize_thread_name(name: str) -> str:
-    sanitized = re.sub(r"[^a-z0-9-]+", "-", name.lower())
-    sanitized = re.sub(r"-{2,}", "-", sanitized).strip("-")
-    if len(sanitized) < 3:
-        sanitized = "ticket"
-    return sanitized[:90]
-
-
-async def _create_ticket_thread(
-    member: discord.Member,
-    ticket_type: TicketType,
-    responses: dict[str, str],
-) -> discord.Thread:
-    if member.guild is None:
-        raise RuntimeError("Cannot create ticket outside of a guild.")
-    channel = await _resolve_support_channel(member.guild)
-    if channel is None:
-        raise RuntimeError("Support channel is not configured.")
-
-    base_name = f"{ticket_type.value}-{member.name}"
-    thread_name = _sanitize_thread_name(base_name)
-    thread = await channel.create_thread(
-        name=thread_name,
-        type=discord.ChannelType.private_thread,
-        auto_archive_duration=1440,
-        invitable=False,
-        reason=f"{_ticket_label(ticket_type)} ticket for {member}",
-    )
-    try:
-        await thread.add_user(member)
-    except discord.HTTPException:
-        LOGGER.warning("Unable to add %s to thread %s", member, thread.id)
-
-    embed = discord.Embed(
-        title=f"{BRAND_NAME} • {_ticket_label(ticket_type)} Ticket",
-        color=_ticket_color(ticket_type),
-        description=f"Ticket opened by {member.mention}",
-    )
-    for field_name, value in responses.items():
-        display_value = value.strip() if value and value.strip() else "No response provided."
-        embed.add_field(name=field_name, value=display_value, inline=False)
-    embed.set_footer(text=f"{BRAND_NAME} • User ID: {member.id}")
-
-    await thread.send(content=member.mention, embed=embed)
-    await _grant_support_team_access(thread)
-    LOGGER.info(
-        "Created %s ticket for user %s in thread %s",
-        ticket_type.value,
-        member,
-        thread.id,
-    )
-    return thread
-
-
-async def _grant_support_team_access(thread: discord.Thread) -> None:
-    guild = thread.guild
-    if guild is None:
-        return
-    role = _support_role(guild)
-    if role is None:
-        return
-    for supporter in role.members:
-        if supporter.bot:
-            continue
-        try:
-            await thread.add_user(supporter)
-        except discord.HTTPException as exc:
-            LOGGER.debug(
-                "Unable to add supporter %s to thread %s: %s",
-                supporter,
-                thread.id,
-                exc,
-            )
-
-
-class TicketReasonModal(discord.ui.Modal):
-    def __init__(self, ticket_type: TicketType):
-        super().__init__(title=f"{_ticket_label(ticket_type)} Request")
-        self.ticket_type = ticket_type
-        prompt = "Share a short summary so staff know how to help."
-        if ticket_type is TicketType.REPORT:
-            prompt = "Describe what happened and who was involved."
-        self.details = discord.ui.TextInput(
-            label="Details",
-            placeholder=prompt,
-            style=discord.TextStyle.paragraph,
-            max_length=1000,
-            required=True,
-        )
-        self.add_item(self.details)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None or not isinstance(
-            interaction.user, discord.Member
-        ):
-            await interaction.response.send_message(
-                "Tickets can only be created inside the server.",
-                ephemeral=True,
-            )
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            thread = await _create_ticket_thread(
-                interaction.user,
-                self.ticket_type,
-                {"Summary": self.details.value},
-            )
-        except RuntimeError as exc:
-            LOGGER.error("Ticket creation failed: %s", exc)
-            await interaction.followup.send(
-                "Sorry, I couldn't create your ticket. Please alert the admins.",
-                ephemeral=True,
-            )
-            return
-        await interaction.followup.send(
-            f"Your {_ticket_label(self.ticket_type)} ticket is ready: {thread.mention}",
-            ephemeral=True,
-        )
-
-
-class ApplicationModal(discord.ui.Modal):
-    def __init__(self, application_type: TicketType):
-        title = f"{TICKET_DETAILS[application_type]['label']} Request"
-        super().__init__(title=title)
-        self.application_type = application_type
-        self.username = discord.ui.TextInput(
-            label="Primary username / IGN",
-            placeholder="e.g. horisont1",
-            max_length=64,
-            required=True,
-        )
-        self.age = discord.ui.TextInput(
-            label="Age",
-            placeholder="How old are you?",
-            max_length=32,
-            required=True,
-        )
-        experience_placeholder = "Describe your staff experience."
-        if application_type is TicketType.CREATOR:
-            experience_placeholder = "Share your channel history & collabs."
-        elif application_type is TicketType.BUILDER:
-            experience_placeholder = "Tell us about previous build projects."
-        self.experience = discord.ui.TextInput(
-            label="Experience",
-            placeholder=experience_placeholder,
-            style=discord.TextStyle.paragraph,
-            max_length=500,
-            required=True,
-        )
-        portfolio_placeholder = "What strengths will you bring to the team?"
-        if application_type is TicketType.CREATOR:
-            portfolio_placeholder = (
-                "Channel links & stats (min 1k subs / 500 views or 20+ live viewers)."
-            )
-        elif application_type is TicketType.BUILDER:
-            portfolio_placeholder = "Links to portfolio, schematics, or screenshots."
-        self.portfolio = discord.ui.TextInput(
-            label="Highlights / Links",
-            placeholder=portfolio_placeholder,
-            style=discord.TextStyle.paragraph,
-            max_length=500,
-            required=True,
-        )
-        self.availability = discord.ui.TextInput(
-            label="Availability",
-            placeholder="Hours per week + time zones you can help.",
-            max_length=200,
-            required=True,
-        )
-        for component in (
-            self.username,
-            self.age,
-            self.experience,
-            self.portfolio,
-            self.availability,
-        ):
-            self.add_item(component)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None or not isinstance(
-            interaction.user, discord.Member
-        ):
-            await interaction.response.send_message(
-                "Applications can only be submitted inside the server.",
-                ephemeral=True,
-            )
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        responses = {
-            "Username": self.username.value,
-            "Age": self.age.value,
-            "Experience": self.experience.value,
-            "Highlights / Links": self.portfolio.value,
-            "Availability": self.availability.value,
-            "Application type": TICKET_DETAILS[self.application_type]["label"],
-        }
-        try:
-            thread = await _create_ticket_thread(
-                interaction.user, self.application_type, responses
-            )
-        except RuntimeError as exc:
-            LOGGER.error("Application ticket failed: %s", exc)
-            await interaction.followup.send(
-                "Sorry, I couldn't submit your application. Please contact staff.",
-                ephemeral=True,
-            )
-            return
-        await interaction.followup.send(
-            f"Thanks! Your application ticket is open: {thread.mention}",
-            ephemeral=True,
-        )
-
-
-class TicketTypeSelect(discord.ui.Select):
-    def __init__(self) -> None:
-        options = []
-        selectable = (
-            TicketType.GENERAL,
-            TicketType.PARTNER,
-            TicketType.REPORT,
-            TicketType.STAFF,
-            TicketType.CREATOR,
-            TicketType.BUILDER,
-        )
-        for ticket_type in selectable:
-            details = TICKET_DETAILS[ticket_type]
-            options.append(
-                discord.SelectOption(
-                    label=details["label"],
-                    value=ticket_type.value,
-                    description=details["description"],
-                    emoji=details["emoji"],
-                )
-            )
-        super().__init__(
-            placeholder="Choose a ticket type",
-            min_values=1,
-            max_values=1,
-            custom_id="support_panel:select",
-            options=options,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        value = self.values[0]
-        ticket_type = TicketType(value)
-        if ticket_type in (
-            TicketType.STAFF,
-            TicketType.CREATOR,
-            TicketType.BUILDER,
-        ):
-            await interaction.response.send_modal(ApplicationModal(ticket_type))
-        else:
-            await interaction.response.send_modal(TicketReasonModal(ticket_type))
-
-
-class StaffApplicationButton(discord.ui.Button):
-    def __init__(self) -> None:
-        super().__init__(
-            label="Staff/Creator App",
-            style=discord.ButtonStyle.primary,
-            emoji=TICKET_DETAILS[TicketType.STAFF]["emoji"],
-            custom_id="support_panel:application",
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
-        await interaction.response.send_modal(ApplicationModal(TicketType.STAFF))
-
-
-class SupportPanelView(discord.ui.View):
-    def __init__(self) -> None:
-        super().__init__(timeout=None)
-        self.add_item(TicketTypeSelect())
-        self.add_item(StaffApplicationButton())
-
-
-async def ensure_support_panel(guild: discord.Guild) -> None:
-    channel = await _resolve_support_channel(guild)
-    if channel is None:
-        LOGGER.warning("Support channel not configured; skipping ticket panel.")
-        return
-
-    embed = discord.Embed(
-        title=f"{BRAND_NAME} Support Desk",
-        description=(
-            f"Need help inside **{BRAND_NAME}**? Use the menu below to open a ticket "
-            "for general help, partnerships, or reports. Want to join the team? Submit "
-            "a staff or creator application with the button."
-        ),
-        color=discord.Color.dark_teal(),
-    )
-    support_lines = [
-        f"{details['emoji']} **{details['label']}** – {details['description']}"
-        for key, details in TICKET_DETAILS.items()
-        if key in (TicketType.GENERAL, TicketType.PARTNER, TicketType.REPORT)
-    ]
-    application_lines = [
-        f"{details['emoji']} **{details['label']}** – {details['description']}"
-        for key, details in TICKET_DETAILS.items()
-        if key in (TicketType.STAFF, TicketType.CREATOR, TicketType.BUILDER)
-    ]
-    embed.add_field(
-        name="Support options",
-        value="\n".join(support_lines),
-        inline=False,
-    )
-    embed.add_field(
-        name="Application options",
-        value="\n".join(application_lines),
-        inline=False,
-    )
-    embed.add_field(
-        name="Application requirements",
-        value=(
-            "• Minimum 1k subscribers & 500 avg views (or 20+ live viewers)\n"
-            "• Strong moderation or community experience\n"
-            "• Professional and respectful conduct at all times"
-        ),
-        inline=False,
-    )
-    support_role = _support_role(guild)
-    staff_tools = (
-        f"{support_role.mention} can use `/ticket_claim` and `/ticket_close` inside "
-        "tickets. Everyone with this role is auto-added."
-        if support_role
-        else "Support leads can use `/ticket_claim` and `/ticket_close` inside any ticket thread."
-    )
-    embed.add_field(name="Staff tools", value=staff_tools, inline=False)
-    embed.set_footer(text=SUPPORT_PANEL_FOOTER)
-
-    panel_message: discord.Message | None = None
-    try:
-        pinned = await channel.pins()
-    except discord.HTTPException as exc:
-        LOGGER.error("Failed to fetch pinned messages: %s", exc)
-        pinned = []
-    for message in pinned:
-        if (
-            message.author == guild.me
-            and message.embeds
-            and SUPPORT_PANEL_FOOTER
-            in (message.embeds[0].footer.text if message.embeds[0].footer else "")
-        ):
-            panel_message = message
-            break
-
-    view = SupportPanelView()
-    if panel_message:
-        try:
-            await panel_message.edit(embed=embed, view=view)
-            LOGGER.info("Updated existing ticket panel in %s", channel.id)
-        except discord.HTTPException as exc:
-            LOGGER.error("Failed to edit ticket panel: %s", exc)
-    else:
-        try:
-            panel_message = await channel.send(embed=embed, view=view)
-            await panel_message.pin()
-            LOGGER.info("Created and pinned ticket panel in %s", channel.id)
-        except discord.HTTPException as exc:
-            LOGGER.error("Failed to create ticket panel: %s", exc)
-
-
-@bot.event
-async def setup_hook() -> None:
-    bot.add_view(SupportPanelView())
-
-
 @bot.event
 async def on_message(message: discord.Message) -> None:
     if message.author.bot:
@@ -921,9 +511,11 @@ async def on_ready() -> None:
     guild = bot.get_guild(config.guild_id)
     guild_info = f" guild={guild.name} ({guild.id})" if guild else ""
     LOGGER.info("Bot connected as %s.%s", bot.user, guild_info)
-    if guild:
-        await ensure_support_panel(guild)
-    global _TREE_SYNCED
+    global _TREE_SYNCED, _SELF_ROLE_VIEWS_REGISTERED
+    if not _SELF_ROLE_VIEWS_REGISTERED:
+        for entry in _SELF_ROLE_CONFIGS:
+            _register_self_role_view(entry)
+        _SELF_ROLE_VIEWS_REGISTERED = True
     if not _TREE_SYNCED:
         try:
             await bot.tree.sync(guild=discord.Object(id=config.guild_id))
@@ -1147,49 +739,78 @@ async def slash_warnings(
 
 
 @bot.tree.command(
-    name="ticket_claim",
-    description="Claim the ticket thread you are currently in.",
+    name="selfroles",
+    description="Create a self-role panel with up to six roles.",
 )
 @app_commands.guilds(GUILD_OBJECT)
 @app_commands.guild_only()
-async def ticket_claim(interaction: discord.Interaction) -> None:
-    guard = await _ticket_staff_guard(interaction)
-    if guard is None:
-        return
-    thread, member = guard
-    await thread.send(f"{member.mention} claimed this ticket.")
-    if interaction.response.is_done():
-        await interaction.followup.send("Ticket claimed.", ephemeral=True)
-    else:
-        await interaction.response.send_message("Ticket claimed.", ephemeral=True)
-
-
-@bot.tree.command(
-    name="ticket_close",
-    description="Close the active ticket thread.",
+@app_commands.describe(
+    channel="Channel where the panel should be posted",
+    role1="First role option",
+    role2="Second role option (optional)",
+    role3="Third role option (optional)",
+    role4="Fourth role option (optional)",
+    role5="Fifth role option (optional)",
+    role6="Sixth role option (optional)",
 )
-@app_commands.guilds(GUILD_OBJECT)
-@app_commands.guild_only()
-@app_commands.describe(reason="Optional closure note")
-async def ticket_close(interaction: discord.Interaction, reason: str | None = None) -> None:
-    guard = await _ticket_staff_guard(interaction)
-    if guard is None:
+@app_commands.checks.has_permissions(manage_roles=True)
+@app_commands.checks.bot_has_permissions(manage_roles=True)
+async def selfroles(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel,
+    role1: discord.Role,
+    role2: discord.Role | None = None,
+    role3: discord.Role | None = None,
+    role4: discord.Role | None = None,
+    role5: discord.Role | None = None,
+    role6: discord.Role | None = None,
+) -> None:
+    config = await _guard_interaction_in_guild(interaction)
+    if config is None or interaction.guild is None:
         return
-    thread, member = guard
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    reason_text = reason.strip() if reason else "No reason provided."
-    await thread.send(
-        f"{member.mention} closed this ticket. Reason: {reason_text}"
-    )
-    try:
-        await thread.edit(archived=True, locked=True, reason=reason_text)
-    except discord.HTTPException as exc:
-        LOGGER.error("Failed to close thread %s: %s", thread.id, exc)
-        await interaction.followup.send(
-            "Could not close the ticket, please try again.", ephemeral=True
+
+    if channel.guild.id != config.guild_id:
+        await interaction.response.send_message(
+            "Please pick a channel from this server.",
+            ephemeral=True,
         )
         return
-    await interaction.followup.send("Ticket closed.", ephemeral=True)
+
+    roles = [role for role in (role1, role2, role3, role4, role5, role6) if role]
+    if not roles:
+        await interaction.response.send_message(
+            "Provide at least one role to include in the panel.",
+            ephemeral=True,
+        )
+        return
+
+    role_ids = [role.id for role in roles]
+    view = SelfRoleView(role_ids, interaction.guild)
+    embed = _build_self_role_embed(roles)
+
+    try:
+        message = await channel.send(embed=embed, view=view)
+    except discord.HTTPException as exc:
+        await interaction.response.send_message(
+            f"I could not post the panel: {exc}",
+            ephemeral=True,
+        )
+        return
+
+    entry = {
+        "guild_id": interaction.guild.id,
+        "channel_id": channel.id,
+        "message_id": message.id,
+        "roles": role_ids,
+    }
+    _SELF_ROLE_CONFIGS.append(entry)
+    _save_self_role_configs()
+    _register_self_role_view(entry)
+
+    await interaction.response.send_message(
+        f"Self-role panel posted in {channel.mention}.",
+        ephemeral=True,
+    )
 
 
 @bot.tree.error
