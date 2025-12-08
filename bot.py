@@ -34,6 +34,8 @@ DEFAULT_CONFIG = {
     "guild_id": 1443680950952394784,
     "role_id": 1444126866746245253,
     "welcome_channel_id": 1444126854553403442,
+    "support_channel_id": 1444126841811112006,
+    "support_team_role_id": 1444995538054418452,
 }
 
 BRAND_NAME = "PvPHeroes | VRBW"
@@ -48,6 +50,7 @@ _SELF_ROLE_VIEWS_REGISTERED = False
 
 DATA_DIR = Path("data")
 WARNINGS_FILE = DATA_DIR / "warnings.json"
+TICKET_STATE_FILE = DATA_DIR / "tickets.json"
 
 FORBIDDEN_WORDS = [
     "nga",
@@ -87,6 +90,97 @@ def _save_warning_store() -> None:
     DATA_DIR.mkdir(exist_ok=True)
     with WARNINGS_FILE.open("w", encoding="utf-8") as handle:
         json.dump(_WARNINGS, handle, indent=2)
+
+
+def _default_ticket_state() -> dict[str, Any]:
+    return {"panels": {}, "tickets": {}}
+
+
+def _load_ticket_state() -> dict[str, Any]:
+    DATA_DIR.mkdir(exist_ok=True)
+    if TICKET_STATE_FILE.exists():
+        try:
+            with TICKET_STATE_FILE.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+                if isinstance(data, dict):
+                    data.setdefault("panels", {})
+                    data.setdefault("tickets", {})
+                    return data  # type: ignore[return-value]
+        except json.JSONDecodeError as exc:
+            LOGGER.warning("Failed to parse ticket store: %s", exc)
+    return _default_ticket_state()
+
+
+_TICKET_STATE: dict[str, Any] = _load_ticket_state()
+
+
+def _save_ticket_state() -> None:
+    DATA_DIR.mkdir(exist_ok=True)
+    with TICKET_STATE_FILE.open("w", encoding="utf-8") as handle:
+        json.dump(_TICKET_STATE, handle, indent=2)
+
+
+def _ticket_panel_store(guild_id: int) -> dict[str, Any]:
+    panels = _TICKET_STATE.setdefault("panels", {})
+    return panels.setdefault(str(guild_id), {})
+
+
+def _ticket_thread_store(guild_id: int) -> Dict[str, Any]:
+    tickets = _TICKET_STATE.setdefault("tickets", {})
+    guild_bucket = tickets.setdefault(str(guild_id), {})
+    return guild_bucket.setdefault("threads", {})
+
+
+def _find_open_ticket_for_user(
+    guild_id: int, user_id: int
+) -> tuple[str, dict[str, Any]] | None:
+    threads = _ticket_thread_store(guild_id)
+    for thread_id, entry in threads.items():
+        if entry.get("user_id") == user_id and entry.get("status") == "open":
+            return thread_id, entry
+    return None
+
+
+def _get_ticket_entry_by_thread(
+    guild_id: int, thread_id: int | str
+) -> dict[str, Any] | None:
+    threads = _ticket_thread_store(guild_id)
+    return threads.get(str(thread_id))
+
+
+def _record_ticket_open(
+    guild_id: int, thread_id: int, user_id: int
+) -> dict[str, Any]:
+    threads = _ticket_thread_store(guild_id)
+    entry = {
+        "thread_id": thread_id,
+        "user_id": user_id,
+        "status": "open",
+        "opened_at": datetime.utcnow().isoformat() + "Z",
+        "closed_at": None,
+        "closed_by": None,
+        "close_reason": None,
+    }
+    threads[str(thread_id)] = entry
+    _save_ticket_state()
+    return entry
+
+
+def _record_ticket_closed(
+    guild_id: int,
+    thread_id: int,
+    *,
+    closed_by: int,
+    reason: str | None = None,
+) -> None:
+    entry = _get_ticket_entry_by_thread(guild_id, thread_id)
+    if not entry:
+        return
+    entry["status"] = "closed"
+    entry["closed_at"] = datetime.utcnow().isoformat() + "Z"
+    entry["closed_by"] = closed_by
+    entry["close_reason"] = reason
+    _save_ticket_state()
 
 
 def _record_warning(
@@ -173,6 +267,8 @@ class BotConfig:
     guild_id: int
     role_id: int
     welcome_channel_id: int | None = None
+    support_channel_id: int | None = None
+    support_team_role_id: int | None = None
 
     @classmethod
     def from_env(cls) -> "BotConfig":
@@ -206,11 +302,23 @@ class BotConfig:
             default=DEFAULT_CONFIG["welcome_channel_id"],
             required=False,
         )
+        support_channel_id = _coerce_int(
+            "DISCORD_SUPPORT_CHANNEL_ID",
+            default=DEFAULT_CONFIG.get("support_channel_id"),
+            required=False,
+        )
+        support_team_role_id = _coerce_int(
+            "DISCORD_SUPPORT_TEAM_ROLE_ID",
+            default=DEFAULT_CONFIG.get("support_team_role_id"),
+            required=False,
+        )
         return cls(
             token=token,
             guild_id=guild_id or 0,
             role_id=role_id or 0,
             welcome_channel_id=welcome_channel_id,
+            support_channel_id=support_channel_id,
+            support_team_role_id=support_team_role_id,
         )
 
 
@@ -392,6 +500,289 @@ def _build_self_role_embed(roles: list[discord.Role]) -> discord.Embed:
     return embed
 
 
+class SupportTicketButton(discord.ui.Button):
+    def __init__(self) -> None:
+        super().__init__(
+            label="Open Support Ticket",
+            style=discord.ButtonStyle.primary,
+            custom_id="support:open",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
+        config = await _guard_interaction_in_guild(interaction)
+        if config is None or interaction.guild is None:
+            return
+        if not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "Join the server to open a support ticket.",
+                ephemeral=True,
+            )
+            return
+        await _open_support_ticket(interaction, interaction.user, config)
+
+
+class SupportTicketView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+        self.add_item(SupportTicketButton())
+
+
+def _get_support_role(
+    guild: discord.Guild, config: BotConfig
+) -> discord.Role | None:
+    if not config.support_team_role_id:
+        return None
+    return guild.get_role(config.support_team_role_id)
+
+
+def _build_support_panel_embed(
+    guild: discord.Guild, support_role: discord.Role | None
+) -> discord.Embed:
+    role_line = (
+        f"{support_role.mention} and the staff team"
+        if support_role
+        else "Our support team"
+    )
+    embed = discord.Embed(
+        title="Need help?",
+        description=(
+            "Tap the button below to start a private thread with the support team. "
+            "Explain the issue in as much detail as you can so we can respond quickly."
+        ),
+        color=discord.Color.green(),
+    )
+    embed.add_field(
+        name="Who sees your ticket?",
+        value=f"{role_line} will be notified right away.",
+        inline=False,
+    )
+    embed.add_field(
+        name="When to use tickets",
+        value="Account issues, purchase questions, reports, or anything sensitive.",
+        inline=False,
+    )
+    embed.set_footer(text=f"{BRAND_NAME} • Support desk")
+    return embed
+
+
+def _format_ticket_thread_name(member: discord.Member) -> str:
+    base = re.sub(r"[^a-z0-9-]+", "-", member.name.lower())
+    base = base.strip("-") or "ticket"
+    name = f"{base}-{member.id}"
+    return name[:90]
+
+
+async def _resolve_support_channel(
+    guild: discord.Guild,
+) -> discord.TextChannel | None:
+    config = _require_config()
+    if not config.support_channel_id:
+        return None
+    channel = guild.get_channel(config.support_channel_id)
+    if channel is None:
+        try:
+            channel = await guild.fetch_channel(config.support_channel_id)
+        except discord.HTTPException as exc:
+            LOGGER.error(
+                "Failed to fetch support channel %s: %s",
+                config.support_channel_id,
+                exc,
+            )
+            return None
+    if not isinstance(channel, discord.TextChannel):
+        LOGGER.error("Configured support channel %s is not a text channel.", channel)
+        return None
+    me = guild.me
+    perms = channel.permissions_for(me) if me else None
+    if not perms or not perms.send_messages:
+        LOGGER.error("Missing permission to send messages in %s", channel)
+        return None
+    if not perms.create_private_threads:
+        LOGGER.error("Missing create_private_threads permission in %s", channel)
+        return None
+    return channel
+
+
+async def _fetch_ticket_thread(
+    guild: discord.Guild, thread_id: int
+) -> discord.Thread | None:
+    thread = guild.get_thread(thread_id)
+    if thread:
+        return thread
+    try:
+        channel = await guild.fetch_channel(thread_id)
+    except discord.HTTPException:
+        return None
+    if isinstance(channel, discord.Thread):
+        return channel
+    return None
+
+
+async def _ensure_support_panel(
+    guild: discord.Guild, *, force_refresh: bool = False
+) -> discord.Message | None:
+    config = _require_config()
+    if not config.support_channel_id:
+        return None
+    channel = await _resolve_support_channel(guild)
+    if channel is None:
+        return None
+    panel_state = _ticket_panel_store(guild.id)
+    message_id = panel_state.get("message_id")
+    if force_refresh and message_id:
+        try:
+            stale = await channel.fetch_message(message_id)
+            await stale.delete()
+        except discord.HTTPException:
+            pass
+        message_id = None
+    if message_id:
+        bot.add_view(SupportTicketView(), message_id=message_id)
+        try:
+            return await channel.fetch_message(message_id)
+        except (discord.NotFound, discord.HTTPException):
+            LOGGER.warning(
+                "Stored support panel %s missing in %s, recreating.",
+                message_id,
+                channel,
+            )
+            message_id = None
+    embed = _build_support_panel_embed(guild, _get_support_role(guild, config))
+    message = await channel.send(embed=embed, view=SupportTicketView())
+    bot.add_view(SupportTicketView(), message_id=message.id)
+    panel_state["channel_id"] = channel.id
+    panel_state["message_id"] = message.id
+    _save_ticket_state()
+    LOGGER.info(
+        "Support ticket panel posted in %s (%s)",
+        channel,
+        channel.id,
+    )
+    return message
+
+
+async def _open_support_ticket(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    config: BotConfig,
+) -> None:
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message(
+            "This action must be used inside the guild.",
+            ephemeral=True,
+        )
+        return
+    channel = await _resolve_support_channel(guild)
+    if channel is None:
+        await interaction.response.send_message(
+            "Support is not configured yet. Please tell an administrator.",
+            ephemeral=True,
+        )
+        return
+    existing = _find_open_ticket_for_user(guild.id, member.id)
+    if existing:
+        thread_id, _ = existing
+        thread = await _fetch_ticket_thread(guild, int(thread_id))
+        if thread:
+            await interaction.response.send_message(
+                f"You already have an open ticket: {thread.mention}",
+                ephemeral=True,
+            )
+            return
+        _record_ticket_closed(
+            guild.id,
+            int(thread_id),
+            closed_by=bot.user.id if bot.user else 0,
+            reason="Ticket thread missing (auto cleanup)",
+        )
+    try:
+        thread = await channel.create_thread(
+            name=_format_ticket_thread_name(member),
+            type=discord.ChannelType.private_thread,
+            auto_archive_duration=10080,
+            invitable=False,
+            reason=f"Support ticket opened by {member}",
+        )
+    except discord.HTTPException as exc:
+        LOGGER.error("Failed to create ticket for %s: %s", member, exc)
+        await interaction.response.send_message(
+            "I could not start a ticket thread. Please contact the moderators directly.",
+            ephemeral=True,
+        )
+        return
+    try:
+        await thread.add_user(member)
+    except discord.HTTPException as exc:
+        LOGGER.warning("Failed adding %s to ticket %s: %s", member, thread.id, exc)
+    support_role = _get_support_role(guild, config)
+    _record_ticket_open(guild.id, thread.id, member.id)
+    embed = discord.Embed(
+        title="Support ticket opened",
+        description=(
+            "Thanks for reaching out! Share the details below and a support agent will reply."
+        ),
+        color=discord.Color.green(),
+    )
+    embed.add_field(name="Opened by", value=member.mention, inline=True)
+    embed.set_footer(text=f"{BRAND_NAME} • Support desk")
+    ping_parts = [member.mention]
+    if support_role:
+        ping_parts.append(support_role.mention)
+    content = " ".join(ping_parts)
+    try:
+        await thread.send(content=content.strip(), embed=embed)
+    except discord.HTTPException as exc:
+        LOGGER.warning("Failed to send intro message for ticket %s: %s", thread.id, exc)
+    await interaction.response.send_message(
+        f"Ticket created: {thread.mention}",
+        ephemeral=True,
+    )
+
+
+def _is_support_agent(member: discord.Member, config: BotConfig) -> bool:
+    support_role = _get_support_role(member.guild, config)
+    if support_role and support_role in member.roles:
+        return True
+    perms = member.guild_permissions
+    return bool(
+        perms.manage_threads
+        or perms.manage_guild
+        or perms.administrator
+        or perms.manage_channels
+    )
+
+
+async def _close_ticket_thread(
+    thread: discord.Thread,
+    *,
+    actor: discord.Member,
+    reason: str | None = None,
+) -> bool:
+    entry = _get_ticket_entry_by_thread(thread.guild.id, thread.id)
+    if not entry or entry.get("status") != "open":
+        return False
+    if thread.archived:
+        try:
+            await thread.edit(archived=False)
+        except discord.HTTPException as exc:
+            LOGGER.warning("Failed to unarchive ticket %s: %s", thread.id, exc)
+    summary = f"Ticket closed by {actor.mention}"
+    if reason:
+        summary += f": {reason}"
+    try:
+        await thread.send(summary)
+    except discord.HTTPException as exc:
+        LOGGER.warning("Failed to send closure message in %s: %s", thread.id, exc)
+    reason_text = reason or "Support ticket closed"
+    try:
+        await thread.edit(archived=True, locked=True, reason=reason_text)
+    except discord.HTTPException as exc:
+        LOGGER.warning("Failed to lock ticket %s: %s", thread.id, exc)
+    _record_ticket_closed(thread.guild.id, thread.id, closed_by=actor.id, reason=reason)
+    return True
+
+
 def _format_ordinal(value: int) -> str:
     if 10 <= value % 100 <= 20:
         suffix = "th"
@@ -523,6 +914,11 @@ async def on_ready() -> None:
             LOGGER.info("Slash commands synced for guild %s", config.guild_id)
         except discord.HTTPException as exc:
             LOGGER.error("Failed to sync slash commands: %s", exc)
+    if guild:
+        try:
+            await _ensure_support_panel(guild)
+        except discord.HTTPException as exc:
+            LOGGER.error("Failed to ensure support panel: %s", exc)
 
 
 @bot.event
@@ -809,6 +1205,110 @@ async def selfroles(
 
     await interaction.response.send_message(
         f"Self-role panel posted in {channel.mention}.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(
+    name="ticket_panel",
+    description="Repost the support ticket panel in the configured channel.",
+)
+@app_commands.guilds(GUILD_OBJECT)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.checks.bot_has_permissions(
+    send_messages=True,
+    create_private_threads=True,
+    manage_threads=True,
+)
+async def ticket_panel(interaction: discord.Interaction) -> None:
+    config = await _guard_interaction_in_guild(interaction)
+    if config is None or interaction.guild is None:
+        return
+    if not config.support_channel_id:
+        await interaction.response.send_message(
+            "Set DISCORD_SUPPORT_CHANNEL_ID before refreshing the panel.",
+            ephemeral=True,
+        )
+        return
+    await interaction.response.defer(thinking=True, ephemeral=True)
+    message = await _ensure_support_panel(interaction.guild, force_refresh=True)
+    if message is None:
+        await interaction.followup.send(
+            "I could not post the support panel. Check my permissions and logs.",
+            ephemeral=True,
+        )
+        return
+    await interaction.followup.send(
+        f"Support panel posted in {message.channel.mention}.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="ticket_close", description="Close an open support ticket.")
+@app_commands.guilds(GUILD_OBJECT)
+@app_commands.guild_only()
+@app_commands.describe(
+    thread="Ticket thread to close (defaults to the current thread)",
+    reason="Optional reason that will be posted in the ticket",
+)
+async def ticket_close(
+    interaction: discord.Interaction,
+    thread: discord.Thread | None = None,
+    reason: str | None = None,
+) -> None:
+    config = await _guard_interaction_in_guild(interaction)
+    if config is None or interaction.guild is None:
+        return
+    if not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message(
+            "This command must be used inside the server.",
+            ephemeral=True,
+        )
+        return
+    target_thread = thread
+    if target_thread is None:
+        if isinstance(interaction.channel, discord.Thread):
+            target_thread = interaction.channel
+        else:
+            await interaction.response.send_message(
+                "Provide which ticket to close or run this from inside it.",
+                ephemeral=True,
+            )
+            return
+    if target_thread.guild.id != interaction.guild.id:
+        await interaction.response.send_message(
+            "That thread belongs to a different server.",
+            ephemeral=True,
+        )
+        return
+    entry = _get_ticket_entry_by_thread(target_thread.guild.id, target_thread.id)
+    if not entry:
+        await interaction.response.send_message(
+            "I don't have any record of that thread as a ticket.",
+            ephemeral=True,
+        )
+        return
+    is_owner = entry.get("user_id") == interaction.user.id
+    if not (is_owner or _is_support_agent(interaction.user, config)):
+        await interaction.response.send_message(
+            "Only the ticket opener or the support team can close it.",
+            ephemeral=True,
+        )
+        return
+    closed = await _close_ticket_thread(
+        target_thread,
+        actor=interaction.user,
+        reason=reason,
+    )
+    if not closed:
+        await interaction.response.send_message(
+            "That ticket is already closed.",
+            ephemeral=True,
+        )
+        return
+    await interaction.response.send_message(
+        f"Ticket closed: {target_thread.mention}",
         ephemeral=True,
     )
 
