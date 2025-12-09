@@ -83,6 +83,21 @@ COMMUNITY_CHANNEL_BLUEPRINT: Sequence[Tuple[str, str]] = (
     ("💬︱general-chat", "General conversation for the community."),
     ("📣︱announcements", "Official updates from staff."),
 )
+APPLICATION_TYPES: Tuple[Tuple[str, str, str], ...] = (
+    ("staff", "Staff", "Moderation & in-game support"),
+    ("creator", "Content Creator", "Share PvP content with the community"),
+    ("builder", "Builder", "Design arenas, hubs, and sky-islands"),
+    ("supporter", "Supporter", "Community evangelists & helpers"),
+    (
+        "developer",
+        "Developer",
+        "Backend/frontend, plugins, and infrastructure builders",
+    ),
+)
+APPLICATION_TYPE_LOOKUP = {
+    key: {"label": label, "description": description}
+    for key, label, description in APPLICATION_TYPES
+}
 
 def _load_warning_store() -> Dict[str, Dict[str, List[dict[str, Any]]]]:
     DATA_DIR.mkdir(exist_ok=True)
@@ -247,6 +262,55 @@ def _record_ticket_closed(
     _save_ticket_state()
 
 
+async def _create_ticket_thread(
+    guild: discord.Guild,
+    member: discord.Member,
+    *,
+    ticket_type: TicketType,
+) -> tuple[discord.Thread | None, str | None]:
+    channel = await _resolve_ticket_parent_channel(guild, ticket_type)
+    if channel is None:
+        label = _ticket_type_display(ticket_type).capitalize()
+        return None, f"{label}s are not configured yet. Please ask an admin to run /setup."
+    existing = _find_open_ticket_for_user(
+        guild.id, member.id, ticket_type=ticket_type
+    )
+    if existing:
+        thread_id, _ = existing
+        thread = await _fetch_ticket_thread(guild, int(thread_id))
+        if thread:
+            return (
+                None,
+                f"You already have an open {_ticket_type_display(ticket_type)}: {thread.mention}",
+            )
+        _record_ticket_closed(
+            guild.id,
+            int(thread_id),
+            closed_by=bot.user.id if bot.user else 0,
+            reason=f"{_ticket_type_display(ticket_type).capitalize()} missing (auto cleanup)",
+        )
+    try:
+        thread = await channel.create_thread(
+            name=_format_ticket_thread_name(member),
+            type=discord.ChannelType.private_thread,
+            auto_archive_duration=10080,
+            invitable=False,
+            reason=f"{_ticket_type_display(ticket_type).capitalize()} opened by {member}",
+        )
+    except discord.HTTPException as exc:
+        LOGGER.error("Failed to create %s for %s: %s", ticket_type, member, exc)
+        return (
+            None,
+            "I could not start that ticket thread. Please contact the moderators directly.",
+        )
+    try:
+        await thread.add_user(member)
+    except discord.HTTPException as exc:
+        LOGGER.warning("Failed adding %s to ticket %s: %s", member, thread.id, exc)
+    _record_ticket_open(guild.id, thread.id, member.id, ticket_type)
+    return thread, None
+
+
 def _record_warning(
     guild_id: int,
     user_id: int,
@@ -278,6 +342,13 @@ def _contains_forbidden_text(message: str) -> tuple[bool, str | None]:
         if word in lowered or word in collapsed:
             return True, word
     return False, None
+
+
+def _clamp_field(value: str, limit: int = 900) -> str:
+    value = value.strip()
+    if len(value) <= limit:
+        return value or "N/A"
+    return value[: limit - 3] + "..."
 
 
 _DURATION_PATTERN = re.compile(r"(\d+)([smhd])")
@@ -620,11 +691,198 @@ class TicketPanelButton(discord.ui.Button):
 
 
 class TicketPanelView(discord.ui.View):
-    def __init__(self, *, include_applications: bool) -> None:
+    def __init__(self) -> None:
         super().__init__(timeout=None)
         self.add_item(TicketPanelButton("support"))
-        if include_applications:
-            self.add_item(TicketPanelButton("application"))
+
+
+class ApplicationSelect(discord.ui.Select):
+    def __init__(self) -> None:
+        options = [
+            discord.SelectOption(
+                label=label,
+                value=key,
+                description=description[:90],
+                emoji="📝",
+            )
+            for key, label, description in APPLICATION_TYPES
+        ]
+        super().__init__(
+            placeholder="Velg hvilken søknad du vil sende …",
+            min_values=1,
+            max_values=1,
+            custom_id="application:select",
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
+        config = await _guard_interaction_in_guild(interaction)
+        if config is None or interaction.guild is None:
+            return
+        if not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "Join the server to submit an application.",
+                ephemeral=True,
+            )
+            return
+        selection = self.values[0]
+        data = APPLICATION_TYPE_LOOKUP.get(selection)
+        if data is None:
+            await interaction.response.send_message(
+                "That application type is not available.",
+                ephemeral=True,
+            )
+            return
+        modal = ApplicationModal(
+            member=interaction.user,
+            guild=interaction.guild,
+            config=config,
+            application_key=selection,
+            application_label=data["label"],
+        )
+        await interaction.response.send_modal(modal)
+
+
+class ApplicationPanelView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+        self.add_item(ApplicationSelect())
+
+
+class ApplicationModal(discord.ui.Modal):
+    def __init__(
+        self,
+        *,
+        member: discord.Member,
+        guild: discord.Guild,
+        config: BotConfig,
+        application_key: str,
+        application_label: str,
+    ) -> None:
+        self.member = member
+        self.guild = guild
+        self.config = config
+        self.application_key = application_key
+        self.application_label = application_label
+        super().__init__(title=f"{application_label} Application")
+        self.discord_user_input = discord.ui.TextInput(
+            label="Discord username",
+            placeholder="imcloudiie",
+            default=str(member),
+            max_length=120,
+        )
+        self.age_input = discord.ui.TextInput(
+            label="Age (16+)",
+            placeholder="18",
+            max_length=3,
+        )
+        self.experience_input = discord.ui.TextInput(
+            label="Relevant experience (servers, skills, etc.)",
+            style=discord.TextStyle.paragraph,
+            max_length=500,
+        )
+        self.motivation_input = discord.ui.TextInput(
+            label=f"Why do you want to join as {application_label}?",
+            style=discord.TextStyle.paragraph,
+            max_length=600,
+        )
+        self.add_item(self.discord_user_input)
+        self.add_item(self.age_input)
+        self.add_item(self.experience_input)
+        self.add_item(self.motivation_input)
+        if application_key == "developer":
+            self.developer_input = discord.ui.TextInput(
+                label="Developer challenge response",
+                style=discord.TextStyle.paragraph,
+                max_length=1000,
+                placeholder=(
+                    "Explain how you'd optimize a start.bat for a Spigot/JAR server, "
+                    "outline a Discord bot stack (backend/frontend/API), describe a "
+                    "BungeeCord plugin that stores data in MariaDB, and list the SQL "
+                    "commands needed to set up the database/user/table."
+                ),
+            )
+            self.add_item(self.developer_input)
+        else:
+            self.developer_input = None
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
+        if interaction.guild != self.guild:
+            await interaction.response.send_message(
+                "This server is no longer available.",
+                ephemeral=True,
+            )
+            return
+        try:
+            age_value = int(self.age_input.value.strip())
+        except ValueError:
+            await interaction.response.send_message(
+                "Please enter your age as a number (16+).",
+                ephemeral=True,
+            )
+            return
+        if age_value < 16:
+            await interaction.response.send_message(
+                "You must be at least 16 to apply.",
+                ephemeral=True,
+            )
+            return
+        thread, error = await _create_ticket_thread(
+            self.guild,
+            self.member,
+            ticket_type="application",
+        )
+        if thread is None:
+            await interaction.response.send_message(error or "Could not create ticket.", ephemeral=True)
+            return
+        embed = discord.Embed(
+            title=f"{self.application_label} application",
+            color=discord.Color.blurple(),
+            description=(
+                f"{self.member.mention} submitted a {self.application_label} application."
+            ),
+        )
+        embed.add_field(
+            name="Discord username",
+            value=_clamp_field(self.discord_user_input.value),
+            inline=True,
+        )
+        embed.add_field(name="Age", value=str(age_value), inline=True)
+        embed.add_field(
+            name="Experience",
+            value=_clamp_field(self.experience_input.value),
+            inline=False,
+        )
+        embed.add_field(
+            name="Motivation",
+            value=_clamp_field(self.motivation_input.value),
+            inline=False,
+        )
+        if self.developer_input is not None:
+            embed.add_field(
+                name="Developer challenge",
+                value=_clamp_field(self.developer_input.value, limit=1000),
+                inline=False,
+            )
+        embed.set_footer(text=f"{BRAND_NAME} • Applications")
+        ticket_role = _get_ticket_role(self.guild, self.config, "application")
+        ping_parts = [self.member.mention]
+        if ticket_role:
+            ping_parts.append(ticket_role.mention)
+        content = " ".join(ping_parts).strip()
+        try:
+            await thread.send(content=content, embed=embed)
+        except discord.HTTPException as exc:
+            LOGGER.warning("Failed to post application for %s: %s", self.member, exc)
+        entry = _get_ticket_entry_by_thread(self.guild.id, thread.id)
+        if entry is not None:
+            entry["application_type"] = self.application_key
+            entry["application_label"] = self.application_label
+            _save_ticket_state()
+        await interaction.response.send_message(
+            f"Application submitted! Continue the review in {thread.mention}.",
+            ephemeral=True,
+        )
 
 
 def _get_ticket_role(
@@ -645,19 +903,9 @@ def _get_ticket_role(
     return guild.get_role(role_id)
 
 
-def _panel_supports_applications(guild: discord.Guild, config: BotConfig) -> bool:
-    panel_state = _ticket_panel_store(guild.id)
-    return bool(
-        config.application_channel_id
-        or _coerce_int_id(panel_state.get("application_channel_id"))
-    )
-
-
 def _build_ticket_panel_embed(
     guild: discord.Guild,
     support_role: discord.Role | None,
-    *,
-    include_applications: bool,
 ) -> discord.Embed:
     role_line = (
         f"{support_role.mention} and the staff team"
@@ -674,28 +922,44 @@ def _build_ticket_panel_embed(
         color=discord.Color.green(),
     )
     embed.add_field(
-        name="Support tickets",
+        name="Need live help?",
         value=(
-            f"Use **Open Support Ticket** for quick help. {role_line} will be pinged "
-            "right away."
+            f"Tap **Open Support Ticket** for moderation issues, reports, or quick help. "
+            f"{role_line} will be pinged immediately."
         ),
         inline=False,
     )
-    if include_applications:
-        embed.add_field(
-            name="Applications",
-            value=(
-                "Use **Submit Application** to send staff applications or long-form "
-                "requests. These go into a separate review queue."
-            ),
-            inline=False,
-        )
     embed.add_field(
         name="Tips",
         value="Include proof/screenshots where relevant so we can resolve things faster.",
         inline=False,
     )
     embed.set_footer(text=f"{BRAND_NAME} • Support desk")
+    return embed
+
+
+def _build_application_panel_embed(
+    guild: discord.Guild,
+) -> discord.Embed:
+    embed = discord.Embed(
+        title="Apply Here",
+        description=(
+            "Pick the team you want to apply for using the dropdown below. "
+            "You'll be asked a few quick questions before the staff team reviews your application."
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="Available applications",
+        value="\n".join(f"• **{label}** — {description}" for _, label, description in APPLICATION_TYPES),
+        inline=False,
+    )
+    embed.add_field(
+        name="Heads up",
+        value="You must be 16+ and able to answer the experience questions honestly.",
+        inline=False,
+    )
+    embed.set_footer(text=f"{BRAND_NAME} • Applications")
     return embed
 
 
@@ -802,8 +1066,7 @@ async def _ensure_support_panel(
     panel_state = _ticket_panel_store(guild.id)
     panel_state["panel_channel_id"] = channel.id
     message_id = panel_state.get("message_id")
-    include_apps = _panel_supports_applications(guild, config)
-    view = TicketPanelView(include_applications=include_apps)
+    view = TicketPanelView()
     if force_refresh and message_id:
         try:
             stale = await channel.fetch_message(message_id)
@@ -825,7 +1088,6 @@ async def _ensure_support_panel(
     embed = _build_ticket_panel_embed(
         guild,
         _get_ticket_role(guild, config, "support"),
-        include_applications=include_apps,
     )
     message = await channel.send(embed=embed, view=view)
     bot.add_view(view, message_id=message.id)
@@ -834,6 +1096,63 @@ async def _ensure_support_panel(
     _save_ticket_state()
     LOGGER.info(
         "Support ticket panel posted in %s (%s)",
+        channel,
+        channel.id,
+    )
+    return message
+
+
+async def _ensure_application_panel(
+    guild: discord.Guild, *, force_refresh: bool = False
+) -> discord.Message | None:
+    config = _require_config()
+    panel_state = _ticket_panel_store(guild.id)
+    application_channel_id = (
+        config.application_channel_id
+        or _coerce_int_id(panel_state.get("application_channel_id"))
+    )
+    if not application_channel_id:
+        return None
+    channel = guild.get_channel(application_channel_id)
+    if channel is None:
+        try:
+            channel = await guild.fetch_channel(application_channel_id)
+        except discord.HTTPException as exc:
+            LOGGER.error("Failed to fetch application channel %s: %s", application_channel_id, exc)
+            return None
+    if not isinstance(channel, discord.TextChannel):
+        LOGGER.error("Application channel %s is not a text channel.", application_channel_id)
+        return None
+    if not _channel_has_ticket_perms(channel, require_threads=True):
+        return None
+    message_id = panel_state.get("application_message_id")
+    view = ApplicationPanelView()
+    if force_refresh and message_id:
+        try:
+            stale = await channel.fetch_message(message_id)
+            await stale.delete()
+        except discord.HTTPException:
+            pass
+        message_id = None
+    if message_id:
+        bot.add_view(view, message_id=message_id)
+        try:
+            return await channel.fetch_message(message_id)
+        except (discord.NotFound, discord.HTTPException):
+            LOGGER.warning(
+                "Stored application panel %s missing in %s, recreating.",
+                message_id,
+                channel,
+            )
+            message_id = None
+    embed = _build_application_panel_embed(guild)
+    message = await channel.send(embed=embed, view=view)
+    bot.add_view(view, message_id=message.id)
+    panel_state["application_message_id"] = message.id
+    panel_state["application_channel_id"] = channel.id
+    _save_ticket_state()
+    LOGGER.info(
+        "Application panel posted in %s (%s)",
         channel,
         channel.id,
     )
@@ -862,53 +1181,18 @@ async def _open_ticket(
             ephemeral=True,
         )
         return
-    channel = await _resolve_ticket_parent_channel(guild, ticket_type)
-    if channel is None:
-        label = _ticket_type_display(ticket_type).capitalize()
-        await interaction.response.send_message(
-            f"{label}s are not configured yet. Please tell an administrator to run /setup.",
-            ephemeral=True,
-        )
-        return
-    existing = _find_open_ticket_for_user(
-        guild.id, member.id, ticket_type=ticket_type
+    thread, error_message = await _create_ticket_thread(
+        guild,
+        member,
+        ticket_type=ticket_type,
     )
-    if existing:
-        thread_id, _ = existing
-        thread = await _fetch_ticket_thread(guild, int(thread_id))
-        if thread:
-            await interaction.response.send_message(
-                f"You already have an open {_ticket_type_display(ticket_type)}: {thread.mention}",
-                ephemeral=True,
-            )
-            return
-        _record_ticket_closed(
-            guild.id,
-            int(thread_id),
-            closed_by=bot.user.id if bot.user else 0,
-            reason=f"{_ticket_type_display(ticket_type).capitalize()} missing (auto cleanup)",
-        )
-    try:
-        thread = await channel.create_thread(
-            name=_format_ticket_thread_name(member),
-            type=discord.ChannelType.private_thread,
-            auto_archive_duration=10080,
-            invitable=False,
-            reason=f"{_ticket_type_display(ticket_type).capitalize()} opened by {member}",
-        )
-    except discord.HTTPException as exc:
-        LOGGER.error("Failed to create %s for %s: %s", ticket_type, member, exc)
+    if thread is None:
         await interaction.response.send_message(
-            "I could not start that ticket thread. Please contact the moderators directly.",
+            error_message or "I could not create that ticket.",
             ephemeral=True,
         )
         return
-    try:
-        await thread.add_user(member)
-    except discord.HTTPException as exc:
-        LOGGER.warning("Failed adding %s to ticket %s: %s", member, thread.id, exc)
     ticket_role = _get_ticket_role(guild, config, ticket_type)
-    _record_ticket_open(guild.id, thread.id, member.id, ticket_type)
     embed = discord.Embed(
         title=_ticket_type_title(ticket_type),
         description=(
@@ -938,9 +1222,10 @@ async def _open_ticket(
 
 
 def _is_support_agent(member: discord.Member, config: BotConfig) -> bool:
-    support_role = _get_support_role(member.guild, config)
-    if support_role and support_role in member.roles:
-        return True
+    for ticket_type in ("support", "application"):
+        role = _get_ticket_role(member.guild, config, ticket_type)
+        if role and role in member.roles:
+            return True
     perms = member.guild_permissions
     return bool(
         perms.manage_threads
@@ -1302,6 +1587,10 @@ async def on_ready() -> None:
             await _ensure_support_panel(guild)
         except discord.HTTPException as exc:
             LOGGER.error("Failed to ensure support panel: %s", exc)
+        try:
+            await _ensure_application_panel(guild)
+        except discord.HTTPException as exc:
+            LOGGER.error("Failed to ensure application panel: %s", exc)
 
 
 @bot.event
@@ -1665,6 +1954,12 @@ async def setup_command(
         except discord.HTTPException as exc:
             LOGGER.error("Failed to refresh support panel during setup: %s", exc)
             results.append(f"• Support panel refresh failed: {exc}")
+        try:
+            await _ensure_application_panel(interaction.guild, force_refresh=True)
+            results.append("• Application panel refreshed.")
+        except discord.HTTPException as exc:
+            LOGGER.error("Failed to refresh application panel during setup: %s", exc)
+            results.append(f"• Application panel refresh failed: {exc}")
     await interaction.followup.send("\n".join(results), ephemeral=True)
 
 
@@ -1700,6 +1995,49 @@ async def ticket_panel(interaction: discord.Interaction) -> None:
         return
     await interaction.followup.send(
         f"Support panel posted in {message.channel.mention}.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(
+    name="application_panel",
+    description="Repost the application dropdown in the configured apply-here channel.",
+)
+@app_commands.guilds(GUILD_OBJECT)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.checks.bot_has_permissions(
+    send_messages=True,
+    create_private_threads=True,
+    manage_threads=True,
+)
+async def application_panel(interaction: discord.Interaction) -> None:
+    config = await _guard_interaction_in_guild(interaction)
+    if config is None or interaction.guild is None:
+        return
+    panel_state = _ticket_panel_store(interaction.guild.id)
+    if not (
+        config.application_channel_id
+        or _coerce_int_id(panel_state.get("application_channel_id"))
+    ):
+        await interaction.response.send_message(
+            "Set DISCORD_APPLICATION_CHANNEL_ID or run /setup support before refreshing the panel.",
+            ephemeral=True,
+        )
+        return
+    await interaction.response.defer(thinking=True, ephemeral=True)
+    message = await _ensure_application_panel(
+        interaction.guild,
+        force_refresh=True,
+    )
+    if message is None:
+        await interaction.followup.send(
+            "I could not post the application panel. Check my permissions and logs.",
+            ephemeral=True,
+        )
+        return
+    await interaction.followup.send(
+        f"Application panel posted in {message.channel.mention}.",
         ephemeral=True,
     )
 
