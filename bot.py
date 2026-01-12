@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -65,6 +66,188 @@ FORBIDDEN_WORDS = [
 FORBIDDEN_MESSAGE = (
     "Your message was removed because it contained language that violates our guidelines."
 )
+
+MESSAGE_LINK_PATTERN = re.compile(
+    r"https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/channels/(?P<guild>\d+)/(?P<channel>\d+)/(?P<message>\d+)"
+)
+
+
+def _find_message_link(text: str) -> tuple[int, int, int] | None:
+    match = MESSAGE_LINK_PATTERN.search(text)
+    if not match:
+        return None
+    try:
+        return (
+            int(match.group("guild")),
+            int(match.group("channel")),
+            int(match.group("message")),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_reaction_spam_settings() -> tuple[str, int]:
+    trigger = os.environ.get("DISCORD_REACTION_TRIGGER_EMOJI", "🥳").strip() or "🥳"
+    try:
+        count = int(os.environ.get("DISCORD_REACTION_SPAM_COUNT", "100"))
+    except ValueError:
+        count = 100
+    count = max(1, min(count, 200))
+    return trigger, count
+
+
+REACTION_TRIGGER_EMOJI, REACTION_SPAM_COUNT = _load_reaction_spam_settings()
+
+# Discord counts reactions per-emoji per-unique-user. A bot can only add each emoji once.
+# For "100 reactions", we therefore add up to N unique emojis.
+REACTION_FALLBACK_EMOJIS: list[str] = [
+    "👍",
+    "👎",
+    "❤️",
+    "🔥",
+    "🎉",
+    "✨",
+    "💯",
+    "😂",
+    "🤣",
+    "😭",
+    "😍",
+    "😎",
+    "🤝",
+    "👏",
+    "🙌",
+    "🙏",
+    "💪",
+    "🤯",
+    "😱",
+    "🤔",
+    "🫡",
+    "✅",
+    "❌",
+    "⚠️",
+    "🚀",
+    "🌟",
+    "⭐",
+    "💥",
+    "🧠",
+    "🫶",
+    "🎯",
+    "📌",
+    "📣",
+    "🧨",
+    "🍀",
+    "🍕",
+    "🍔",
+    "🍟",
+    "🌮",
+    "🍣",
+    "🍩",
+    "🍿",
+    "☕",
+    "🧋",
+    "🥤",
+    "🍺",
+    "🍷",
+    "🎮",
+    "🕹️",
+    "🎲",
+    "🧩",
+    "⚽",
+    "🏀",
+    "🏈",
+    "⚾",
+    "🎾",
+    "🏐",
+    "🏓",
+    "🏸",
+    "🥇",
+    "🥈",
+    "🥉",
+    "🏆",
+    "🎖️",
+    "🎁",
+    "🎈",
+    "🎊",
+    "🪩",
+    "🎵",
+    "🎶",
+    "🎸",
+    "🥁",
+    "🎺",
+    "🎻",
+    "📸",
+    "📷",
+    "🎬",
+    "📰",
+    "📚",
+    "📝",
+    "🧾",
+    "💡",
+    "🔧",
+    "🛠️",
+    "⚙️",
+    "🧪",
+    "🧬",
+    "🔒",
+    "🔓",
+    "🔑",
+    "🧭",
+    "🗺️",
+    "⏳",
+    "⌛",
+    "🕰️",
+    "📅",
+    "🗓️",
+    "📍",
+    "🌍",
+    "🌎",
+    "🌏",
+    "🏔️",
+    "🏖️",
+    "🏙️",
+    "🌋",
+    "🌈",
+    "☀️",
+    "🌙",
+    "⭐️",
+    "☁️",
+    "🌧️",
+    "❄️",
+    "⚡",
+    "🌊",
+    "🐶",
+    "🐱",
+    "🦊",
+    "🐻",
+    "🐼",
+    "🐸",
+    "🦄",
+    "🐙",
+    "🐢",
+    "🐝",
+    "🦋",
+    "🌸",
+    "🌻",
+    "🌿",
+    "🎄",
+]
+
+
+def _build_unique_reaction_list(primary: str, count: int) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _add(value: str) -> None:
+        if value and value not in seen:
+            seen.add(value)
+            out.append(value)
+
+    _add(primary)
+    for emoji in REACTION_FALLBACK_EMOJIS:
+        if len(out) >= count:
+            break
+        _add(emoji)
+    return out[:count]
 
 
 def _load_warning_store() -> Dict[str, Dict[str, List[dict[str, Any]]]]:
@@ -523,6 +706,88 @@ async def on_ready() -> None:
             LOGGER.info("Slash commands synced for guild %s", config.guild_id)
         except discord.HTTPException as exc:
             LOGGER.error("Failed to sync slash commands: %s", exc)
+
+
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent) -> None:
+    """Reaction-triggered "mass react" helper.
+
+    Usage:
+    - Post a message that contains a Discord message link.
+    - React to THAT message with 🥳 (or DISCORD_REACTION_TRIGGER_EMOJI).
+    - Bot will fetch the linked message and add up to DISCORD_REACTION_SPAM_COUNT unique reactions.
+
+    Note: Discord does not allow the same user/bot to add the same emoji multiple times.
+    """
+    if bot.user and payload.user_id == bot.user.id:
+        return
+
+    # Only trigger on the configured emoji (unicode)
+    if payload.emoji.id is not None:
+        return
+    if (payload.emoji.name or "") != REACTION_TRIGGER_EMOJI:
+        return
+
+    try:
+        config = _require_config()
+    except RuntimeError:
+        return
+
+    if payload.guild_id != config.guild_id:
+        return
+
+    channel = bot.get_channel(payload.channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(payload.channel_id)
+        except discord.HTTPException:
+            return
+    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+        return
+
+    try:
+        trigger_message = await channel.fetch_message(payload.message_id)
+    except discord.HTTPException:
+        return
+
+    link = _find_message_link(trigger_message.content)
+    if link is None:
+        return
+    guild_id, target_channel_id, target_message_id = link
+    if guild_id != config.guild_id:
+        return
+
+    target_channel = bot.get_channel(target_channel_id)
+    if target_channel is None:
+        try:
+            target_channel = await bot.fetch_channel(target_channel_id)
+        except discord.HTTPException:
+            return
+    if not isinstance(target_channel, (discord.TextChannel, discord.Thread)):
+        return
+
+    try:
+        target_message = await target_channel.fetch_message(target_message_id)
+    except discord.HTTPException:
+        return
+
+    # Build the list of unique reactions and apply them.
+    reactions = _build_unique_reaction_list(REACTION_TRIGGER_EMOJI, REACTION_SPAM_COUNT)
+    if len(reactions) < REACTION_SPAM_COUNT:
+        LOGGER.info(
+            "Reaction spam capped at %s/%s (not enough unique emojis configured).",
+            len(reactions),
+            REACTION_SPAM_COUNT,
+        )
+
+    for emoji in reactions:
+        try:
+            await target_message.add_reaction(emoji)
+        except discord.HTTPException:
+            # Ignore (already reacted, missing perms, invalid emoji, etc.)
+            continue
+        # Tiny yield to keep the event loop responsive; rate limits are handled by discord.py.
+        await asyncio.sleep(0)
 
 
 @bot.event
