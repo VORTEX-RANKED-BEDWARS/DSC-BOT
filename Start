@@ -13,3 +13,15 @@ Running locally:
 4. `python bot.py`
 
 The bot automatically runs in guild `1443680950952394784`, assigns role `1444126866746245253`, and posts a rich welcome embed (with avatar + member number) straight into channel `1444126854553403442`. Auto-moderation removes slurs/profanity (e.g. nga/n1gga/n!gger/retard/fucking) and records warnings. Moderation is handled via slash commands (`/autorole_refresh`, `/ban`, `/kick`, `/mute`, `/warn`, `/warnings`). Use `/selfroles #channel @role1 [@role2 ... @role6]` to drop a button-based self-role panel; panels are persisted in `data/self_roles.json` so buttons keep working after restarts. Enable the Message Content intent for the bot in the Discord Developer Portal so automod and commands can inspect messages. All default messaging is now branded for **PvPHeroes | VRBW**, and the bot only speaks English.
+
+Additional commands:
+- `/ping`: quick health check (latency).
+- `/staff [message]`: pings configured staff roles (or moderators by permission) with an optional message.
+- Ticket system:
+  - `/ticket`: creates (or reuses) a private `ticket-<user_id>` channel.
+  - `/ticketpanel #channel`: posts a persistent "Create Ticket" button panel (stored in `data/ticket_panels.json`).
+  - `/ticket_close [reason]`: closes the current ticket (owner or staff).
+  - `/ticket_add @member` and `/ticket_remove @member`: manage access to the current ticket (staff only).
+- `/purge <1-100>`: bulk delete messages in the current channel (Manage Messages).
+
+Ticket data is persisted in `data/tickets.json` so "one open ticket per user" survives restarts.
